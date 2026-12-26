@@ -1,0 +1,4 @@
+-keep class com.akari.agent.tweak.xposed.** { *; }
+-keep class com.akari.agent.tweak.prefs.ModuleStatus { *; }
+-keep class org.luckypray.dexkit.** { *; }
+-dontwarn de.robv.android.xposed.**

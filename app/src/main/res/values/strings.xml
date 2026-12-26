@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Akari Agent Tweak</string>
+    <string name="xposed_description">Material 3 Expressive 视觉替换、全局系统字体、推送到达 WebRTC 预热与原生系统文本选择器（保留 Quote）</string>
+</resources>

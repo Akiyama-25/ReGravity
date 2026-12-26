@@ -1,0 +1,23 @@
+# ReGravity 占位符映射
+#
+# 构建前由 tools/apply_placeholders.py 统一替换，仓库里不直接写目标应用的真实标识。
+#
+# 规则：
+#   1) 以 LEGACY_ 开头的键：纯文本替换（用于还原逆向副本里的脱敏占位符）
+#   2) 其它键：替换源码中的 @KEY@ 令牌
+# 每行 KEY=VALUE，# 开头为注释，空行忽略。
+
+# --- 目标应用标识（@KEY@ 令牌）---
+TARGET_PACKAGE=com.google.android.apps.antigravity
+TARGET_PACKAGE_SLASH=com/google/android/apps/antigravity
+TARGET_MAIN_ACTIVITY=com.google.android.apps.antigravity.mobile.MobileMainActivity
+TARGET_PUSH_CUSTOMIZER=com/google/android/apps/antigravity/mobile/notifications/actions/PushNotificationCustomizer
+TARGET_FONT_FAMILY=google-sans
+TARGET_FONT_FAMILY_DISPLAY=Google Sans
+
+# --- 逆向副本的脱敏占位符（源码里若出现则一并还原）---
+LEGACY_Kp3Lm=Google
+LEGACY_Qx7Vt=Antigravity
+LEGACY_Ms5Hd=Gms
+LEGACY_Zr9Bn=Gemini
+LEGACY_Fb2Wq=Firebase
