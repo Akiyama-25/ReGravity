@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build:
-    name: Build debug APK
+    name: Build APK
     runs-on: ubuntu-latest
 
     steps:
@@ -53,11 +53,41 @@ jobs:
           echo "--- 使用的占位符映射 ---"
           grep -vE '^\s*(#|$)' tools/placeholder-map.txt
 
+      - name: Decode release signing keystore
+        id: signing
+        if: ${{ env.SIGNING_KEYSTORE_BASE64 != '' }}
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="$RUNNER_TEMP/regravity-release.p12"
+          printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          echo "keystore_path=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Build signed release APK
+        if: ${{ steps.signing.outputs.keystore_path != '' }}
+        env:
+          SIGNING_KEYSTORE_FILE: ${{ steps.signing.outputs.keystore_path }}
+          SIGNING_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        shell: bash
+        run: gradle :app:assembleRelease --no-daemon --stacktrace --console=plain
+
       - name: Build debug APK
         shell: bash
         run: gradle :app:assembleDebug --no-daemon --stacktrace --console=plain
 
-      - name: Upload APK
+      - name: Upload release APK
+        if: ${{ steps.signing.outputs.keystore_path != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReGravity-release
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
           name: ReGravity-debug

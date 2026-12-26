@@ -82,8 +82,11 @@ object DexKitResolver {
                     methods {
                         add { name = "onActivityStarted" }
                         add { name = "onActivityStopped" }
+                        add {
+                            name = "<clinit>"
+                            usingNumbers(700)
+                        }
                     }
-                    usingEqNumbers(700L)
                 }
             }.firstOrNull()?.name
 
@@ -131,14 +134,19 @@ object DexKitResolver {
                 matcher {
                     methods {
                         add {
-                            usingTypes(actionModeRunnerName)
+                            invokeMethods {
+                                add {
+                                    declaredClass = actionModeRunnerName
+                                    name = "<init>"
+                                }
+                            }
                         }
                     }
                 }
-            }.firstOrNull { it.interfaceNames.size == 1 }
+            }.firstOrNull { it.interfaces.size == 1 }
         } else null
 
-        val providerInterface = platformProvider?.interfaceNames?.firstOrNull() ?: return null
+        val providerInterface = platformProvider?.interfaces?.firstOrNull()?.name ?: return null
 
         // 查找同一接口的另一个实现类（即 App 自定义的 nbl）
         return bridge.findClass {

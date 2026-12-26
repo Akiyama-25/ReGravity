@@ -147,7 +147,7 @@ private fun HomeScreen(
             LargeTopAppBar(
                 title = {
                     Text(
-                        text = "Akari Agent Tweak",
+                        text = "ReGravity",
                         fontWeight = FontWeight.SemiBold,
                     )
                 },
