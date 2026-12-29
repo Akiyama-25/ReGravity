@@ -91,6 +91,13 @@ class HookEntry : IXposedHookLoadPackage {
                 XposedBridge.log("$TAG: SystemFontHook failed: $it")
             }
         }
+        if (config.enableM3E && config.enableEmphasizedTypography) {
+            runCatching {
+                M3ExpressiveHook.installEarlyTypography(classLoader, anchors)
+            }.onFailure {
+                XposedBridge.log("$TAG: M3ExpressiveHook early typography failed: $it")
+            }
+        }
         if (config.enableSystemTextSelection) {
             runCatching {
                 SystemTextSelectionHook.install(classLoader, anchors, config)

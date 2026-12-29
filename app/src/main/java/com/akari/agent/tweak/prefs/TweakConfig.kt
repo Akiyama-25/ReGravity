@@ -12,6 +12,8 @@ data class TweakConfig(
     val enableMonetDynamicColor: Boolean = true,
     val enableAmoledDark: Boolean = false,
     val enableExpressiveMotion: Boolean = true,
+    val enableEmphasizedTypography: Boolean = true,
+    val enableExpressiveShapes: Boolean = true,
     // 2. 全局系统字体
     val enableSystemFont: Boolean = true,
     val clearFontFeatureSettings: Boolean = true,
@@ -31,6 +33,8 @@ data class TweakConfig(
         const val KEY_ENABLE_MONET = "enable_monet"
         const val KEY_ENABLE_AMOLED = "enable_amoled"
         const val KEY_ENABLE_MOTION = "enable_motion"
+        const val KEY_ENABLE_EMPHASIZED_TYPOGRAPHY = "enable_emphasized_typography"
+        const val KEY_ENABLE_EXPRESSIVE_SHAPES = "enable_expressive_shapes"
 
         const val KEY_ENABLE_SYSTEM_FONT = "enable_system_font"
         const val KEY_CLEAR_FONT_FEATURES = "clear_font_features"
@@ -59,6 +63,8 @@ data class TweakConfig(
             enableMonetDynamicColor = prefs.getBoolean(KEY_ENABLE_MONET, true),
             enableAmoledDark = prefs.getBoolean(KEY_ENABLE_AMOLED, false),
             enableExpressiveMotion = prefs.getBoolean(KEY_ENABLE_MOTION, true),
+            enableEmphasizedTypography = prefs.getBoolean(KEY_ENABLE_EMPHASIZED_TYPOGRAPHY, true),
+            enableExpressiveShapes = prefs.getBoolean(KEY_ENABLE_EXPRESSIVE_SHAPES, true),
             enableSystemFont = prefs.getBoolean(KEY_ENABLE_SYSTEM_FONT, true),
             clearFontFeatureSettings = prefs.getBoolean(KEY_CLEAR_FONT_FEATURES, true),
             hookLegacyTypeface = prefs.getBoolean(KEY_HOOK_LEGACY_TYPEFACE, true),
@@ -75,6 +81,8 @@ data class TweakConfig(
                 .putBoolean(KEY_ENABLE_MONET, config.enableMonetDynamicColor)
                 .putBoolean(KEY_ENABLE_AMOLED, config.enableAmoledDark)
                 .putBoolean(KEY_ENABLE_MOTION, config.enableExpressiveMotion)
+                .putBoolean(KEY_ENABLE_EMPHASIZED_TYPOGRAPHY, config.enableEmphasizedTypography)
+                .putBoolean(KEY_ENABLE_EXPRESSIVE_SHAPES, config.enableExpressiveShapes)
                 .putBoolean(KEY_ENABLE_SYSTEM_FONT, config.enableSystemFont)
                 .putBoolean(KEY_CLEAR_FONT_FEATURES, config.clearFontFeatureSettings)
                 .putBoolean(KEY_HOOK_LEGACY_TYPEFACE, config.hookLegacyTypeface)

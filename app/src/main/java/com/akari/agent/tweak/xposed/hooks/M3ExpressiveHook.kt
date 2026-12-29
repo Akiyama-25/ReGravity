@@ -50,7 +50,29 @@ object M3ExpressiveHook {
     @Volatile
     private var cachedMotionProxy: Any? = null
 
+    @Volatile
+    private var cachedExpressiveShapes: Any? = null
+
+    @Volatile
+    private var typographyHookInstalled = false
+
     private val motionProxyLock = Any()
+    private val shapesLock = Any()
+
+    /**
+     * 早期安装 M3E 15 档 Emphasized 强调字重 Hook（需在 jwp.<clinit> 静态初始化 jwp.c 之前挂载）。
+     */
+    fun installEarlyTypography(
+        classLoader: ClassLoader,
+        anchors: ResolvedAnchors,
+    ) {
+        if (typographyHookInstalled) return
+        val typographyClassName = anchors.typographyClass ?: return
+        val typographyClass = XposedHelpers.findClassIfExists(typographyClassName, classLoader) ?: return
+        if (hookEmphasizedTypography(typographyClass)) {
+            typographyHookInstalled = true
+        }
+    }
 
     fun install(
         app: Application,
@@ -59,6 +81,10 @@ object M3ExpressiveHook {
         config: TweakConfig,
     ) {
         trackTopActivity(app)
+
+        if (config.enableEmphasizedTypography && !typographyHookInstalled) {
+            installEarlyTypography(classLoader, anchors)
+        }
 
         val valuesClassName = anchors.themeValuesClass
         if (valuesClassName == null) {
@@ -75,6 +101,7 @@ object M3ExpressiveHook {
         }
 
         val colorSchemeClass = mainCtor.parameterTypes[0]
+        val shapesClass = mainCtor.parameterTypes[2]
         val motionSchemeInterface = mainCtor.parameterTypes[3]
 
         XposedBridge.hookMethod(mainCtor, object : XC_MethodHook() {
@@ -93,7 +120,14 @@ object M3ExpressiveHook {
                         param.args[0] = dynamicScheme
                     }
                 }
-                // 2. 替换 MotionScheme 为官方 Material 3 Expressive 弹簧曲线（免硬编码推导）
+                // 2. 替换 Shapes 为 M3E 柔和增强圆角梯度
+                if (config.enableExpressiveShapes) {
+                    val expressiveShapes = getOrBuildExpressiveShapes(shapesClass, param.args[2])
+                    if (expressiveShapes != null) {
+                        param.args[2] = expressiveShapes
+                    }
+                }
+                // 3. 替换 MotionScheme 为官方 Material 3 Expressive 弹簧曲线（免硬编码推导）
                 if (config.enableExpressiveMotion && motionSchemeInterface.isInterface) {
                     val proxy = getOrBuildExpressiveMotionProxy(
                         classLoader = classLoader,
@@ -109,13 +143,13 @@ object M3ExpressiveHook {
         XposedBridge.log("$TAG: hooked MaterialTheme Values (${valuesClass.name})")
 
         if (config.enableMonetDynamicColor) {
-            // 3. 同步 LocalTextSelectionColors (cwe)，消除原版蓝色选区高亮与光标水滴
+            // 4. 同步 LocalTextSelectionColors (cwe)，消除原版蓝色选区高亮与光标水滴
             hookSelectionColors(app, classLoader, anchors.selectionColorsClass)
 
-            // 4. 同步 AgyExtendedColors (jwl) 中的品牌蓝/表面玻璃/光环色，保留功能语义色
+            // 5. 同步 AgyExtendedColors (jwl) 中的品牌蓝/表面玻璃/光环色，保留功能语义色
             hookExtendedColors(app, classLoader, anchors.extendedColorsClass, config.enableAmoledDark)
 
-            // 5. 同步主窗口与气泡窗口背景色，消除冷启与深浅色切换闪烁
+            // 6. 同步主窗口与气泡窗口背景色，消除冷启与深浅色切换闪烁
             hookActivityWindowBackground(classLoader, MAIN_ACTIVITY, config.enableAmoledDark)
             hookActivityWindowBackground(classLoader, BUBBLE_ACTIVITY, config.enableAmoledDark)
         }
@@ -661,5 +695,222 @@ object M3ExpressiveHook {
                 }
             )
         }
+    }
+
+    /**
+     * 补全 Material 3 Expressive 15 档 Emphasized 强调字重：
+     * 宿主 jwp.c() 构造 30 参 Typography (dgr) 时直接把前 15 档（Baseline）原样复用给了后 15 档（Emphasized）。
+     * 本 Hook 拦截 dgr 的 30 参主构造，当 args[15 + i] === args[i] 时按官方 M3E 规范阶梯提升 Emphasized 字重：
+     * - Display (0..2)、Headline (3..5)、TitleLarge (6)、Body (9..11)：字重 +100（如 400 -> 500，500 -> 600，上限 800）
+     * - TitleMedium/Small (7..8)、LabelLarge/Medium/Small (12..14)：字重 +200（如 500 -> 700 Bold，上限 800）
+     * 通过 TextStyle.copy (fcj.y) 仅覆写 fontWeight（bit 2），100% 保留字体族、行高、字号与 OpenType 设置。
+     */
+    private fun hookEmphasizedTypography(typographyClass: Class<*>): Boolean {
+        val ctor30 = typographyClass.declaredConstructors.firstOrNull { c ->
+            val p = c.parameterTypes
+            p.size == 30 && p.all { it == p[0] }
+        } ?: return false
+
+        val textStyleClass = ctor30.parameterTypes[0]
+
+        // 定位 TextStyle 静态 copy 方法 fcj.y(fcj, long, long, FontWeight, FontFamily, String, ..., int mask)
+        val copyMethod = textStyleClass.declaredMethods.firstOrNull { m ->
+            Modifier.isStatic(m.modifiers) &&
+                m.returnType == textStyleClass &&
+                m.parameterTypes.size == 16 &&
+                m.parameterTypes[0] == textStyleClass &&
+                m.parameterTypes[1] == Long::class.javaPrimitiveType &&
+                m.parameterTypes[2] == Long::class.javaPrimitiveType &&
+                m.parameterTypes[5] == String::class.java &&
+                m.parameterTypes[15] == Int::class.javaPrimitiveType
+        } ?: return false
+
+        val fontWeightClass = copyMethod.parameterTypes[3]
+        val fontWeightCtor = fontWeightClass.declaredConstructors.firstOrNull {
+            it.parameterTypes.size == 1 && it.parameterTypes[0] == Int::class.javaPrimitiveType
+        }?.apply { isAccessible = true } ?: return false
+
+        val weightIntField = fontWeightClass.declaredFields.firstOrNull {
+            !Modifier.isStatic(it.modifiers) && it.type == Int::class.javaPrimitiveType
+        }?.apply { isAccessible = true } ?: return false
+
+        copyMethod.isAccessible = true
+        // 仅修改 bit 2 (fontWeight)，其余全部沿用原 TextStyle 字段
+        val copyOnlyFontWeightMask = 0xFFFFFF xor 4
+
+        XposedBridge.hookMethod(ctor30, object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam) {
+                for (i in 0 until 15) {
+                    val baseStyle = param.args[i] ?: continue
+                    val emphStyle = param.args[15 + i]
+                    // 仅当宿主未区分 Emphasized 槽位（直接复用同一实例）时补全强调字重
+                    if (emphStyle !== baseStyle) continue
+
+                    val baseWeight = extractFontWeight(baseStyle, fontWeightClass, weightIntField) ?: 400
+                    val delta = when (i) {
+                        7, 8, 12, 13, 14 -> 200 // titleMedium/Small, labelLarge/Medium/Small
+                        else -> 100              // display*, headline*, titleLarge, body*
+                    }
+                    val targetWeight = (baseWeight + delta).coerceIn(500, 800)
+                    if (targetWeight == baseWeight) continue
+
+                    runCatching {
+                        val newWeightObj = fontWeightCtor.newInstance(targetWeight)
+                        val copied = copyMethod.invoke(
+                            null,
+                            baseStyle,
+                            0L,
+                            0L,
+                            newWeightObj,
+                            null,
+                            null,
+                            0L,
+                            null,
+                            0,
+                            0,
+                            0L,
+                            null,
+                            null,
+                            0,
+                            0,
+                            copyOnlyFontWeightMask,
+                        )
+                        if (copied != null) {
+                            param.args[15 + i] = copied
+                        }
+                    }
+                }
+            }
+        })
+
+        XposedBridge.log(
+            "$TAG: hooked M3E 15-slot Emphasized Typography (${typographyClass.name}, style=${textStyleClass.name})"
+        )
+        return true
+    }
+
+    private fun extractFontWeight(
+        textStyle: Any,
+        fontWeightClass: Class<*>,
+        weightIntField: java.lang.reflect.Field,
+    ): Int? {
+        for (field in textStyle.javaClass.declaredFields) {
+            if (Modifier.isStatic(field.modifiers)) continue
+            val sub = runCatching {
+                field.isAccessible = true
+                field.get(textStyle)
+            }.getOrNull() ?: continue
+
+            if (fontWeightClass.isInstance(sub)) {
+                return runCatching { weightIntField.getInt(sub) }.getOrNull()
+            }
+
+            // TextStyle.b 为 SpanStyle (fbt)，内部持有 FontWeight (fep) 字段
+            for (inner in sub.javaClass.declaredFields) {
+                if (Modifier.isStatic(inner.modifiers) || inner.type != fontWeightClass) continue
+                val fw = runCatching {
+                    inner.isAccessible = true
+                    inner.get(sub)
+                }.getOrNull() ?: continue
+                return runCatching { weightIntField.getInt(fw) }.getOrNull()
+            }
+        }
+        return null
+    }
+
+    /**
+     * 补全 Material 3 Expressive Shapes 圆角梯度增强：
+     * 免硬编码从宿主传入的 Shapes (dcp) 推导 RoundedCornerShape (cev) 与 DpCornerSize (cex)，
+     * 构造更柔和的 M3E 圆角阶梯（保留 full 与 none 不变）：
+     * - extraSmall: 4dp -> 6dp
+     * - small: 8dp -> 12dp
+     * - medium: 12dp -> 16dp
+     * - large: 16dp -> 20dp
+     * - largeIncreased: 20dp -> 24dp
+     * - extraLarge: 28dp -> 32dp
+     * - extraLargeIncreased: 32dp -> 36dp
+     * - extraExtraLarge: 48dp -> 48dp
+     */
+    private fun getOrBuildExpressiveShapes(
+        shapesClass: Class<*>,
+        sampleShapes: Any?,
+    ): Any? {
+        cachedExpressiveShapes?.let { return it }
+        if (sampleShapes == null) return null
+
+        synchronized(shapesLock) {
+            cachedExpressiveShapes?.let { return it }
+            val built = runCatching {
+                buildExpressiveShapesFromSample(shapesClass, sampleShapes)
+            }.onFailure {
+                XposedBridge.log("$TAG: buildExpressiveShapes failed: $it")
+            }.getOrNull()
+            if (built != null) {
+                cachedExpressiveShapes = built
+            }
+            return built
+        }
+    }
+
+    private fun buildExpressiveShapesFromSample(
+        shapesClass: Class<*>,
+        sampleShapes: Any,
+    ): Any? {
+        // 查找 dcp 9 参主构造：(extraSmall, small, medium, large, extraLarge, largeIncreased, extraLargeIncreased, extraExtraLarge, int mask)
+        val ctor9 = shapesClass.declaredConstructors.firstOrNull { c ->
+            val p = c.parameterTypes
+            p.size == 9 &&
+                p[8] == Int::class.javaPrimitiveType &&
+                (0..7).all { p[it] == p[0] }
+        }?.apply { isAccessible = true } ?: return null
+
+        val cornerBasedShapeClass = ctor9.parameterTypes[0]
+        val shapeCtor4 = cornerBasedShapeClass.declaredConstructors.firstOrNull { c ->
+            val p = c.parameterTypes
+            p.size == 4 && p.all { it == p[0] }
+        }?.apply { isAccessible = true } ?: return null
+
+        val cornerSizeInterface = shapeCtor4.parameterTypes[0]
+
+        // 从 sampleShapes 的任意一个 RoundedCornerShape 实例中提取 DpCornerSize (cex(float))
+        val sampleShape = shapesClass.declaredFields
+            .filter { !Modifier.isStatic(it.modifiers) && it.type == cornerBasedShapeClass }
+            .firstNotNullOfOrNull { f ->
+                runCatching {
+                    f.isAccessible = true
+                    f.get(sampleShapes)
+                }.getOrNull()
+            } ?: return null
+
+        val dpCornerSizeCtor = cornerBasedShapeClass.declaredFields
+            .filter { !Modifier.isStatic(it.modifiers) && cornerSizeInterface.isAssignableFrom(it.type) }
+            .firstNotNullOfOrNull { f ->
+                runCatching {
+                    f.isAccessible = true
+                    val cornerSizeObj = f.get(sampleShape) ?: return@runCatching null
+                    cornerSizeObj.javaClass.declaredConstructors.firstOrNull { c ->
+                        c.parameterTypes.size == 1 && c.parameterTypes[0] == Float::class.javaPrimitiveType
+                    }?.apply { isAccessible = true }
+                }.getOrNull()
+            } ?: return null
+
+        fun roundedDp(dp: Float): Any {
+            val size = dpCornerSizeCtor.newInstance(dp)
+            return shapeCtor4.newInstance(size, size, size, size)
+        }
+
+        val shapes = ctor9.newInstance(
+            roundedDp(6f),   // arg0 -> a: extraSmall
+            roundedDp(12f),  // arg1 -> b: small
+            roundedDp(16f),  // arg2 -> c: medium
+            roundedDp(20f),  // arg3 -> d: large
+            roundedDp(32f),  // arg4 -> e: extraLarge
+            roundedDp(24f),  // arg5 -> f: largeIncreased
+            roundedDp(36f),  // arg6 -> g: extraLargeIncreased
+            roundedDp(48f),  // arg7 -> h: extraExtraLarge
+            0,               // mask = 0 (使用上述 8 个自定义圆角，保留默认 full / none)
+        )
+        XposedBridge.log("$TAG: built M3E Expressive Shapes (${shapesClass.name})")
+        return shapes
     }
 }
