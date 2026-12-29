@@ -20,6 +20,7 @@ data class ResolvedAnchors(
     val fontFactoryClass: String? = null,            // defpackage.jwp ("Akari-sans" + ss02)
     val foregroundTrackerClass: String? = null,      // defpackage.kcz (ActivityLifecycleCallbacks + 700ms)
     val pushCustomizerClass: String? = null,         // defpackage.lnf ("PushNotificationCustomizer")
+    val pushEventHandlerClass: String? = null,       // defpackage.lni ("PushNotificationEventHandler")
     val providableLocalSubclasses: List<String> = emptyList(), // concrete subclasses of ProvidableCompositionLocal (dpu, dtm, ...)
     val customTextProviderClass: String? = null,     // defpackage.nbl (0-arg ctor impl of TextContextMenuProvider clt)
     val selectionFilterHelperClass: String? = null,  // defpackage.ndz ("agy_pill_icon_decoration" + static (Object, List) -> Boolean)
@@ -28,8 +29,8 @@ data class ResolvedAnchors(
 
 object DexKitResolver {
     private const val TAG = "AkariTweak/DexKit"
-    private const val CACHE_SCHEMA_VERSION = "2"
-    private const val CACHE_FILE_NAME = "akari_tweak_dexkit_anchors_v2.properties"
+    private const val CACHE_SCHEMA_VERSION = "3"
+    private const val CACHE_FILE_NAME = "akari_tweak_dexkit_anchors_v3.properties"
 
     fun resolve(apkPath: String, dataDir: String?): ResolvedAnchors {
         val apkFile = File(apkPath)
@@ -81,6 +82,10 @@ object DexKitResolver {
                 matcher { usingStrings("@TARGET_PUSH_CUSTOMIZER@") }
             }.singleOrNull()?.name
 
+            val pushEventHandler = bridge.findClass {
+                matcher { usingStrings("@TARGET_PACKAGE_SLASH@/mobile/notifications/actions/PushNotificationEventHandler") }
+            }.singleOrNull()?.name
+
             // ndz 与 lur 均包含 "agy_pill_icon_decoration"，通过静态方法 (Object, List) -> Boolean 精确区分 ndz
             val selectionFilterHelper = bridge.findClass {
                 matcher {
@@ -127,6 +132,7 @@ object DexKitResolver {
                 fontFactoryClass = fontFactory,
                 foregroundTrackerClass = foregroundTracker,
                 pushCustomizerClass = pushCustomizer,
+                pushEventHandlerClass = pushEventHandler,
                 providableLocalSubclasses = providableLocalSubclasses,
                 customTextProviderClass = customTextProvider,
                 selectionFilterHelperClass = selectionFilterHelper,
@@ -264,6 +270,7 @@ object DexKitResolver {
                 fontFactoryClass = props.getProperty("fontFactoryClass")?.ifEmpty { null },
                 foregroundTrackerClass = props.getProperty("foregroundTrackerClass")?.ifEmpty { null },
                 pushCustomizerClass = props.getProperty("pushCustomizerClass")?.ifEmpty { null },
+                pushEventHandlerClass = props.getProperty("pushEventHandlerClass")?.ifEmpty { null },
                 providableLocalSubclasses = subclasses,
                 customTextProviderClass = props.getProperty("customTextProviderClass")?.ifEmpty { null },
                 selectionFilterHelperClass = props.getProperty("selectionFilterHelperClass")?.ifEmpty { null },
@@ -287,6 +294,7 @@ object DexKitResolver {
                 setProperty("fontFactoryClass", a.fontFactoryClass.orEmpty())
                 setProperty("foregroundTrackerClass", a.foregroundTrackerClass.orEmpty())
                 setProperty("pushCustomizerClass", a.pushCustomizerClass.orEmpty())
+                setProperty("pushEventHandlerClass", a.pushEventHandlerClass.orEmpty())
                 setProperty("providableLocalSubclasses", a.providableLocalSubclasses.joinToString(","))
                 setProperty("customTextProviderClass", a.customTextProviderClass.orEmpty())
                 setProperty("selectionFilterHelperClass", a.selectionFilterHelperClass.orEmpty())

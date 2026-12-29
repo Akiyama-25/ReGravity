@@ -75,6 +75,7 @@ private enum class Screen { Home, About }
 fun TweakApp() {
     val context = LocalContext.current
     val prefs = remember { TweakConfig.getAppPrefs(context) }
+    val isActivated = remember { ModuleStatus.isActivated(context) }
     var config by remember { mutableStateOf(TweakConfig.loadFromApp(prefs)) }
     var currentScreen by remember { mutableStateOf(Screen.Home) }
     var backProgress by remember { mutableFloatStateOf(0f) }
@@ -113,7 +114,7 @@ fun TweakApp() {
             when (screen) {
                 Screen.Home -> HomeScreen(
                     config = config,
-                    isActivated = ModuleStatus.isActivated(),
+                    isActivated = isActivated,
                     onUpdate = ::updateConfig,
                     onOpenAbout = { currentScreen = Screen.About },
                 )
@@ -159,7 +160,7 @@ private fun HomeScreen(
                         )
                     }
                 },
-                colors = TopAppBarDefaults.largeTopAppBarColors(
+                colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
                     scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
                 ),
@@ -188,14 +189,14 @@ private fun HomeScreen(
                 ExpressiveGroupCard {
                     ToggleRow(
                         title = "启用官方 M3E 替换",
-                        subtitle = "接管宿主 MaterialTheme 配色与动效体系（重启目标 App 生效）",
+                        subtitle = "接管宿主 MaterialTheme 配色、动效、强调字重与圆角体系",
                         checked = config.enableM3E,
                         onCheckedChange = { v -> onUpdate { it.copy(enableM3E = v) } },
                     )
                     GroupDivider()
                     ToggleRow(
                         title = "系统 Monet 动态取色",
-                        subtitle = "将宿主硬编码静态色表替换为 Android 14+ 48 色动态色板",
+                        subtitle = "以 Android 14+ 官方 48 色语义色板替换静态配色，并同步选区高亮与扩展色",
                         checked = config.enableMonetDynamicColor,
                         enabled = config.enableM3E,
                         onCheckedChange = { v -> onUpdate { it.copy(enableMonetDynamicColor = v) } },
@@ -203,7 +204,7 @@ private fun HomeScreen(
                     GroupDivider()
                     ToggleRow(
                         title = "AMOLED 纯黑深色表面",
-                        subtitle = "深色模式下将主背景与基础表面色设为 #000000",
+                        subtitle = "深色模式下将主背景设为 #000000，并保留低饱和壁纸色调容器层级",
                         checked = config.enableAmoledDark,
                         enabled = config.enableM3E && config.enableMonetDynamicColor,
                         onCheckedChange = { v -> onUpdate { it.copy(enableAmoledDark = v) } },
@@ -215,6 +216,22 @@ private fun HomeScreen(
                         checked = config.enableExpressiveMotion,
                         enabled = config.enableM3E,
                         onCheckedChange = { v -> onUpdate { it.copy(enableExpressiveMotion = v) } },
+                    )
+                    GroupDivider()
+                    ToggleRow(
+                        title = "15 档 Emphasized 强调字重",
+                        subtitle = "补全 M3E Typography 后 15 档强调样式字重梯度，提升标题与标签层级",
+                        checked = config.enableEmphasizedTypography,
+                        enabled = config.enableM3E,
+                        onCheckedChange = { v -> onUpdate { it.copy(enableEmphasizedTypography = v) } },
+                    )
+                    GroupDivider()
+                    ToggleRow(
+                        title = "Expressive 圆角形状增强",
+                        subtitle = "按 M3E 规范柔和放大组件与容器圆角梯度（6dp – 48dp）",
+                        checked = config.enableExpressiveShapes,
+                        enabled = config.enableM3E,
+                        onCheckedChange = { v -> onUpdate { it.copy(enableExpressiveShapes = v) } },
                     )
                 }
             }
@@ -228,7 +245,7 @@ private fun HomeScreen(
                 ExpressiveGroupCard {
                     ToggleRow(
                         title = "替换为系统默认字体",
-                        subtitle = "跳过 Akari Sans 可下载字体，保留字号/行高/字重与代码块等宽字体",
+                        subtitle = "覆盖标题、标签与对话正文，跳过 Akari Sans 下载并保留代码块等宽字体",
                         checked = config.enableSystemFont,
                         onCheckedChange = { v -> onUpdate { it.copy(enableSystemFont = v) } },
                     )
@@ -323,14 +340,14 @@ private fun HomeScreen(
                 ExpressiveGroupCard {
                     ToggleRow(
                         title = "恢复系统悬浮 ActionMode",
-                        subtitle = "解除 App 自有文本选择弹窗样式，恢复系统原生长按菜单",
+                        subtitle = "解除 App 自有文本选择弹窗样式，恢复系统原生长按菜单并放行系统项",
                         checked = config.enableSystemTextSelection,
                         onCheckedChange = { v -> onUpdate { it.copy(enableSystemTextSelection = v) } },
                     )
                     GroupDivider()
                     ToggleRow(
-                        title = "保留 Quote 并放行系统项",
-                        subtitle = "恢复全选、翻译、分享及 PROCESS_TEXT，同时保留原版 Quote 与复制去重",
+                        title = "保留 Quote 按钮",
+                        subtitle = "在系统原生菜单中保留对话引用（Quote）入口，关闭后仅展示系统选项与复制",
                         checked = config.keepQuoteAction,
                         enabled = config.enableSystemTextSelection,
                         onCheckedChange = { v -> onUpdate { it.copy(keepQuoteAction = v) } },
@@ -399,36 +416,9 @@ private fun AboutScreen(
                     ExpressiveGroupCard {
                         InfoRow("模块版本", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
                         GroupDivider()
-                        InfoRow("目标作用域", "@TARGET_PACKAGE@")
-                        GroupDivider()
-                        InfoRow("混淆定位", "DexKit 2.0 动态锚点 + 按版本缓存")
+                        InfoRow("混淆定位", "DexKit 2.0 动态锚点 + 文件缓存")
                         GroupDivider()
                         InfoRow("UI 设计规范", "Material 3 Expressive + Edge-to-Edge + Predictive Back")
-                    }
-                }
-                item {
-                    Card(
-                        shape = RoundedCornerShape(24.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                        ),
-                    ) {
-                        Column(modifier = Modifier.padding(18.dp)) {
-                            Text(
-                                text = "生效说明",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                text = "1. 在 LSPosed 中勾选「Akari Agent」(com.akari.agent) 并启用本模块。\n" +
-                                    "2. 建议在系统省电策略中将目标 App 设为「无限制」，确保通知到达时可顺利完成后台 WebRTC 预热。\n" +
-                                    "3. 修改开关后，强行停止并重新打开目标 App 即可生效。",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            )
-                        }
                     }
                 }
             }
@@ -477,9 +467,9 @@ private fun StatusBannerCard(isActivated: Boolean) {
                 Spacer(Modifier.height(2.dp))
                 Text(
                     text = if (isActivated) {
-                        "作用域：com.akari.agent · 配置已就绪"
+                        "模块运行正常 · 配置已就绪"
                     } else {
-                        "请在 LSPosed 管理器中启用本模块并勾选 com.akari.agent"
+                        "未检测到 Xposed 框架激活状态"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = contentColor.copy(alpha = 0.85f),
