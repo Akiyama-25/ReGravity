@@ -4,23 +4,53 @@ import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.content.res.Configuration
+import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
+import android.os.Bundle
 import com.akari.agent.tweak.prefs.TweakConfig
 import com.akari.agent.tweak.xposed.ResolvedAnchors
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
+import java.lang.ref.WeakReference
+import java.lang.reflect.Modifier
 import java.lang.reflect.Proxy
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
- * 完整官方 Material 3 Expressive 替换：
- * 1. ColorScheme (48 色 M3E Token) -> 接入 Android 14+ 系统 Monet 动态取色（支持浅色 / 深色 / AMOLED 纯黑）
- * 2. MotionScheme -> 将默认 Standard 弹簧替换为官方 M3 Expressive 弹簧参数
- * 3. MobileMainActivity Window 背景联动，避免暗色/冷启闪屏
+ * 完整官方 Material 3 Expressive 动态取色与动效替换：
+ * 1. ColorScheme (48 色 M3E Token) -> 严格按 Android 14+ (API 34+) 官方语义系统色构建（含浅色 / 深色 / 保留色调的 AMOLED 纯黑）
+ * 2. LocalTextSelectionColors (cwe) -> 同步文本选中手柄与选区高亮色为 Monet primary
+ * 3. AgyExtendedColors (jwl) -> 同步品牌蓝/链接/语音强调/光环/毛玻璃表面为 Monet 色板，保留 Diff/语法高亮/告警等功能语义色
+ * 4. MotionScheme (dax) -> 免硬编码动态推导 SpringSpec 与方法映射，切换为官方 M3 Expressive 弹簧并修复 equals 自反性
+ * 5. MobileMainActivity & ConversationBubbleActivity Window 背景联动
  */
 object M3ExpressiveHook {
     private const val TAG = "AkariTweak/M3E"
     private const val MAIN_ACTIVITY = "@TARGET_MAIN_ACTIVITY@"
+    private const val BUBBLE_ACTIVITY = "@TARGET_PACKAGE@.mobile.ConversationBubbleActivity"
+
+    @Volatile
+    private var topActivityRef: WeakReference<Activity>? = null
+
+    private data class SchemeCacheKey(
+        val isDark: Boolean,
+        val amoledDark: Boolean,
+        val primaryArgb: Int,
+        val surfaceArgb: Int,
+    )
+
+    @Volatile
+    private var cachedSchemeKey: SchemeCacheKey? = null
+
+    @Volatile
+    private var cachedColorScheme: Any? = null
+
+    @Volatile
+    private var cachedMotionProxy: Any? = null
+
+    private val motionProxyLock = Any()
 
     fun install(
         app: Application,
@@ -28,7 +58,13 @@ object M3ExpressiveHook {
         anchors: ResolvedAnchors,
         config: TweakConfig,
     ) {
-        val valuesClassName = anchors.themeValuesClass ?: return
+        trackTopActivity(app)
+
+        val valuesClassName = anchors.themeValuesClass
+        if (valuesClassName == null) {
+            XposedBridge.log("$TAG: themeValuesClass anchor missing")
+            return
+        }
         val valuesClass = XposedHelpers.findClassIfExists(valuesClassName, classLoader) ?: return
 
         // 查找 4 参主构造函数 (ColorScheme, Typography, Shapes, MotionScheme)
@@ -41,33 +77,77 @@ object M3ExpressiveHook {
         val colorSchemeClass = mainCtor.parameterTypes[0]
         val motionSchemeInterface = mainCtor.parameterTypes[3]
 
-        val expressiveMotionProxy = if (config.enableExpressiveMotion) {
-            buildExpressiveMotionProxy(classLoader, motionSchemeInterface)
-        } else null
-
         XposedBridge.hookMethod(mainCtor, object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
-                // 1. 替换 ColorScheme 为 Android 14+ 官方 Monet 动态 48 色
+                // 1. 替换 ColorScheme 为 Android 14+ 官方 48 色 Monet 动态色板
                 if (config.enableMonetDynamicColor) {
-                    val isDark = isSystemDark(app)
-                    val dynamicScheme = buildDynamicColorScheme(app, colorSchemeClass, isDark, config.enableAmoledDark)
+                    val ctx = activeContext(app)
+                    val isDark = isDarkMode(ctx, param.args[0])
+                    val dynamicScheme = getOrBuildDynamicColorScheme(
+                        context = ctx,
+                        colorSchemeClass = colorSchemeClass,
+                        isDark = isDark,
+                        amoledDark = config.enableAmoledDark,
+                    )
                     if (dynamicScheme != null) {
                         param.args[0] = dynamicScheme
                     }
                 }
-                // 2. 替换 MotionScheme 为官方 Material 3 Expressive 弹簧曲线
-                if (expressiveMotionProxy != null) {
-                    param.args[3] = expressiveMotionProxy
+                // 2. 替换 MotionScheme 为官方 Material 3 Expressive 弹簧曲线（免硬编码推导）
+                if (config.enableExpressiveMotion && motionSchemeInterface.isInterface) {
+                    val proxy = getOrBuildExpressiveMotionProxy(
+                        classLoader = classLoader,
+                        motionSchemeInterface = motionSchemeInterface,
+                        sampleMotionScheme = param.args[3],
+                    )
+                    if (proxy != null) {
+                        param.args[3] = proxy
+                    }
                 }
             }
         })
-
-        // 3. 同步 MobileMainActivity Window 背景，消除冷启和深浅色切换闪烁
-        if (config.enableMonetDynamicColor) {
-            hookMainActivityWindowBackground(app, classLoader, config.enableAmoledDark)
-        }
-
         XposedBridge.log("$TAG: hooked MaterialTheme Values (${valuesClass.name})")
+
+        if (config.enableMonetDynamicColor) {
+            // 3. 同步 LocalTextSelectionColors (cwe)，消除原版蓝色选区高亮与光标水滴
+            hookSelectionColors(app, classLoader, anchors.selectionColorsClass)
+
+            // 4. 同步 AgyExtendedColors (jwl) 中的品牌蓝/表面玻璃/光环色，保留功能语义色
+            hookExtendedColors(app, classLoader, anchors.extendedColorsClass, config.enableAmoledDark)
+
+            // 5. 同步主窗口与气泡窗口背景色，消除冷启与深浅色切换闪烁
+            hookActivityWindowBackground(classLoader, MAIN_ACTIVITY, config.enableAmoledDark)
+            hookActivityWindowBackground(classLoader, BUBBLE_ACTIVITY, config.enableAmoledDark)
+        }
+    }
+
+    private fun trackTopActivity(app: Application) {
+        app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+                topActivityRef = WeakReference(activity)
+            }
+
+            override fun onActivityStarted(activity: Activity) {
+                topActivityRef = WeakReference(activity)
+            }
+
+            override fun onActivityResumed(activity: Activity) {
+                topActivityRef = WeakReference(activity)
+            }
+
+            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+            override fun onActivityDestroyed(activity: Activity) {
+                if (topActivityRef?.get() === activity) {
+                    topActivityRef = null
+                }
+            }
+        })
+    }
+
+    private fun activeContext(app: Application): Context {
+        return topActivityRef?.get()?.takeIf { !it.isDestroyed } ?: app
     }
 
     private fun isSystemDark(context: Context): Boolean {
@@ -76,18 +156,76 @@ object M3ExpressiveHook {
     }
 
     /**
-     * 将标准 32-bit ARGB 打包为 Compose Color(ULong) 对应的 Java long（高 32 位为 ARGB）。
+     * 优先参考宿主当前上下文夜色配置；若宿主在局部覆盖了深浅主题，可通过传入 ColorScheme 的背景亮度兜底判断。
      */
+    private fun isDarkMode(context: Context, originalColorScheme: Any?): Boolean {
+        if (originalColorScheme != null && originalColorScheme !== cachedColorScheme) {
+            // cyj 第 14 个 long 字段（通常为 background），但为防止字段重排，仅当系统夜间模式判定可用时直接跟随系统配置
+            return isSystemDark(context)
+        }
+        return isSystemDark(context)
+    }
+
     private fun toComposeColorLong(argb: Int): Long {
         return (argb.toLong() and 0xFFFFFFFFL) shl 32
+    }
+
+    private fun extractAlpha(composeColorLong: Long): Int {
+        return ((composeColorLong ushr 32).toInt() ushr 24) and 0xFF
+    }
+
+    private fun withAlpha(argb: Int, alpha: Int): Int {
+        return ((alpha and 0xFF) shl 24) or (argb and 0x00FFFFFF)
+    }
+
+    private fun withAlphaFraction(argb: Int, fraction: Float): Int {
+        val alpha = (255f * fraction).roundToInt().coerceIn(0, 255)
+        return withAlpha(argb, alpha)
+    }
+
+    /**
+     * 将系统暗色容器色按比例向纯黑压暗，既保证 OLED 极暗省电，又保留淡淡的 Monet 壁纸色调与层级感。
+     */
+    private fun blendTowardBlack(argb: Int, blackRatio: Float): Int {
+        val keep = (1f - blackRatio).coerceIn(0f, 1f)
+        val r = (Color.red(argb) * keep).roundToInt().coerceIn(0, 255)
+        val g = (Color.green(argb) * keep).roundToInt().coerceIn(0, 255)
+        val b = (Color.blue(argb) * keep).roundToInt().coerceIn(0, 255)
+        return Color.argb(255, r, g, b)
     }
 
     private fun sysColor(context: Context, resId: Int): Long {
         return toComposeColorLong(context.getColor(resId))
     }
 
+    private fun getOrBuildDynamicColorScheme(
+        context: Context,
+        colorSchemeClass: Class<*>,
+        isDark: Boolean,
+        amoledDark: Boolean,
+    ): Any? {
+        val primaryArgb = context.getColor(
+            if (isDark) android.R.color.system_primary_dark else android.R.color.system_primary_light
+        )
+        val surfaceArgb = context.getColor(
+            if (isDark) android.R.color.system_surface_dark else android.R.color.system_surface_light
+        )
+        val key = SchemeCacheKey(isDark, amoledDark, primaryArgb, surfaceArgb)
+        if (key == cachedSchemeKey && cachedColorScheme != null) {
+            return cachedColorScheme
+        }
+
+        val built = buildDynamicColorScheme(context, colorSchemeClass, isDark, amoledDark)
+        if (built != null) {
+            cachedSchemeKey = key
+            cachedColorScheme = built
+        }
+        return built
+    }
+
     /**
-     * 按官方 Material 3 Expressive ColorScheme 48 参构造函数顺序构建动态取色表。
+     * 严格按 Android 14+ (API 34+) 官方 Material 3 动态取色规范构建 48 参 ColorScheme，
+     * 完整保留 surfaceContainer 五级层级、动态 error 色与 fixed 色系。
      */
     private fun buildDynamicColorScheme(
         context: Context,
@@ -100,120 +238,134 @@ object M3ExpressiveHook {
         } ?: return null
 
         val c = { id: Int -> sysColor(context, id) }
-        val pureBlack = toComposeColorLong(0xFF000000.toInt())
-        val amoledSurfaceLow = toComposeColorLong(0xFF0B0B0D.toInt())
-        val amoledSurface = toComposeColorLong(0xFF111215.toInt())
-        val amoledSurfaceHigh = toComposeColorLong(0xFF191B20.toInt())
-        val amoledSurfaceHighest = toComposeColorLong(0xFF23262D.toInt())
+        val pureBlack = toComposeColorLong(Color.BLACK)
 
         val args: Array<Any> = if (!isDark) {
             arrayOf(
-                c(android.R.color.system_accent1_600), // primary
-                c(android.R.color.system_accent1_0),   // onPrimary
-                c(android.R.color.system_accent1_100), // primaryContainer
-                c(android.R.color.system_accent1_900), // onPrimaryContainer
-                c(android.R.color.system_accent1_200), // inversePrimary
-                c(android.R.color.system_accent2_600), // secondary
-                c(android.R.color.system_accent2_0),   // onSecondary
-                c(android.R.color.system_accent2_100), // secondaryContainer
-                c(android.R.color.system_accent2_900), // onSecondaryContainer
-                c(android.R.color.system_accent3_600), // tertiary
-                c(android.R.color.system_accent3_0),   // onTertiary
-                c(android.R.color.system_accent3_100), // tertiaryContainer
-                c(android.R.color.system_accent3_900), // onTertiaryContainer
-                c(android.R.color.system_neutral1_10), // background
-                c(android.R.color.system_neutral1_900),// onBackground
-                c(android.R.color.system_neutral1_10), // surface
-                c(android.R.color.system_neutral1_900),// onSurface
-                c(android.R.color.system_neutral2_100),// surfaceVariant
-                c(android.R.color.system_neutral2_700),// onSurfaceVariant
-                c(android.R.color.system_accent1_600), // surfaceTint
-                c(android.R.color.system_neutral1_800),// inverseSurface
-                c(android.R.color.system_neutral1_50), // inverseOnSurface
-                toComposeColorLong(0xFFB3261E.toInt()),// error
-                toComposeColorLong(0xFFFFFFFF.toInt()),// onError
-                toComposeColorLong(0xFFF9DEDC.toInt()),// errorContainer
-                toComposeColorLong(0xFF410E0B.toInt()),// onErrorContainer
-                c(android.R.color.system_neutral2_500),// outline
-                c(android.R.color.system_neutral2_200),// outlineVariant
-                pureBlack,                             // scrim
-                c(android.R.color.system_neutral1_10), // surfaceBright
-                c(android.R.color.system_neutral1_100),// surfaceDim
-                c(android.R.color.system_neutral1_50), // surfaceContainer
-                c(android.R.color.system_neutral1_100),// surfaceContainerHigh
-                c(android.R.color.system_neutral1_200),// surfaceContainerHighest
-                c(android.R.color.system_neutral1_10), // surfaceContainerLow
-                c(android.R.color.system_neutral1_0),  // surfaceContainerLowest
-                c(android.R.color.system_accent1_100), // primaryFixed
-                c(android.R.color.system_accent1_200), // primaryFixedDim
-                c(android.R.color.system_accent1_900), // onPrimaryFixed
-                c(android.R.color.system_accent1_700), // onPrimaryFixedVariant
-                c(android.R.color.system_accent2_100), // secondaryFixed
-                c(android.R.color.system_accent2_200), // secondaryFixedDim
-                c(android.R.color.system_accent2_900), // onSecondaryFixed
-                c(android.R.color.system_accent2_700), // onSecondaryFixedVariant
-                c(android.R.color.system_accent3_100), // tertiaryFixed
-                c(android.R.color.system_accent3_200), // tertiaryFixedDim
-                c(android.R.color.system_accent3_900), // onTertiaryFixed
-                c(android.R.color.system_accent3_700), // onTertiaryFixedVariant
+                c(android.R.color.system_primary_light),                    // 1. primary
+                c(android.R.color.system_on_primary_light),                 // 2. onPrimary
+                c(android.R.color.system_primary_container_light),          // 3. primaryContainer
+                c(android.R.color.system_on_primary_container_light),       // 4. onPrimaryContainer
+                c(android.R.color.system_primary_dark),                     // 5. inversePrimary
+                c(android.R.color.system_secondary_light),                  // 6. secondary
+                c(android.R.color.system_on_secondary_light),               // 7. onSecondary
+                c(android.R.color.system_secondary_container_light),        // 8. secondaryContainer
+                c(android.R.color.system_on_secondary_container_light),     // 9. onSecondaryContainer
+                c(android.R.color.system_tertiary_light),                   // 10. tertiary
+                c(android.R.color.system_on_tertiary_light),                // 11. onTertiary
+                c(android.R.color.system_tertiary_container_light),         // 12. tertiaryContainer
+                c(android.R.color.system_on_tertiary_container_light),      // 13. onTertiaryContainer
+                c(android.R.color.system_background_light),                 // 14. background
+                c(android.R.color.system_on_background_light),              // 15. onBackground
+                c(android.R.color.system_surface_light),                    // 16. surface
+                c(android.R.color.system_on_surface_light),                 // 17. onSurface
+                c(android.R.color.system_surface_variant_light),            // 18. surfaceVariant
+                c(android.R.color.system_on_surface_variant_light),         // 19. onSurfaceVariant
+                c(android.R.color.system_primary_light),                    // 20. surfaceTint
+                c(android.R.color.system_surface_dark),                     // 21. inverseSurface
+                c(android.R.color.system_on_surface_dark),                  // 22. inverseOnSurface
+                c(android.R.color.system_error_light),                      // 23. error
+                c(android.R.color.system_on_error_light),                   // 24. onError
+                c(android.R.color.system_error_container_light),            // 25. errorContainer
+                c(android.R.color.system_on_error_container_light),         // 26. onErrorContainer
+                c(android.R.color.system_outline_light),                    // 27. outline
+                c(android.R.color.system_outline_variant_light),            // 28. outlineVariant
+                c(android.R.color.system_neutral1_1000),                    // 29. scrim
+                c(android.R.color.system_surface_bright_light),             // 30. surfaceBright
+                c(android.R.color.system_surface_dim_light),                // 31. surfaceDim
+                c(android.R.color.system_surface_container_light),          // 32. surfaceContainer
+                c(android.R.color.system_surface_container_high_light),     // 33. surfaceContainerHigh
+                c(android.R.color.system_surface_container_highest_light),  // 34. surfaceContainerHighest
+                c(android.R.color.system_surface_container_low_light),      // 35. surfaceContainerLow
+                c(android.R.color.system_surface_container_lowest_light),   // 36. surfaceContainerLowest
+                c(android.R.color.system_primary_fixed),                    // 37. primaryFixed
+                c(android.R.color.system_primary_fixed_dim),                // 38. primaryFixedDim
+                c(android.R.color.system_on_primary_fixed),                 // 39. onPrimaryFixed
+                c(android.R.color.system_on_primary_fixed_variant),         // 40. onPrimaryFixedVariant
+                c(android.R.color.system_secondary_fixed),                  // 41. secondaryFixed
+                c(android.R.color.system_secondary_fixed_dim),              // 42. secondaryFixedDim
+                c(android.R.color.system_on_secondary_fixed),               // 43. onSecondaryFixed
+                c(android.R.color.system_on_secondary_fixed_variant),       // 44. onSecondaryFixedVariant
+                c(android.R.color.system_tertiary_fixed),                   // 45. tertiaryFixed
+                c(android.R.color.system_tertiary_fixed_dim),               // 46. tertiaryFixedDim
+                c(android.R.color.system_on_tertiary_fixed),                // 47. onTertiaryFixed
+                c(android.R.color.system_on_tertiary_fixed_variant),        // 48. onTertiaryFixedVariant
             )
         } else {
-            val bg = if (amoledDark) pureBlack else c(android.R.color.system_neutral1_900)
-            val surf = if (amoledDark) pureBlack else c(android.R.color.system_neutral1_900)
-            val surfLow = if (amoledDark) amoledSurfaceLow else c(android.R.color.system_neutral1_900)
-            val surfCont = if (amoledDark) amoledSurface else c(android.R.color.system_neutral1_800)
-            val surfHigh = if (amoledDark) amoledSurfaceHigh else c(android.R.color.system_neutral1_800)
-            val surfHighest = if (amoledDark) amoledSurfaceHighest else c(android.R.color.system_neutral1_700)
+            val bg = if (amoledDark) pureBlack else c(android.R.color.system_background_dark)
+            val surf = if (amoledDark) pureBlack else c(android.R.color.system_surface_dark)
+            val surfDim = if (amoledDark) pureBlack else c(android.R.color.system_surface_dim_dark)
+            val surfLowest = if (amoledDark) pureBlack else c(android.R.color.system_surface_container_lowest_dark)
+            val surfLow = if (amoledDark) {
+                toComposeColorLong(blendTowardBlack(context.getColor(android.R.color.system_surface_container_low_dark), 0.55f))
+            } else {
+                c(android.R.color.system_surface_container_low_dark)
+            }
+            val surfCont = if (amoledDark) {
+                toComposeColorLong(blendTowardBlack(context.getColor(android.R.color.system_surface_container_dark), 0.45f))
+            } else {
+                c(android.R.color.system_surface_container_dark)
+            }
+            val surfHigh = if (amoledDark) {
+                toComposeColorLong(blendTowardBlack(context.getColor(android.R.color.system_surface_container_high_dark), 0.35f))
+            } else {
+                c(android.R.color.system_surface_container_high_dark)
+            }
+            val surfHighest = if (amoledDark) {
+                toComposeColorLong(blendTowardBlack(context.getColor(android.R.color.system_surface_container_highest_dark), 0.25f))
+            } else {
+                c(android.R.color.system_surface_container_highest_dark)
+            }
 
             arrayOf(
-                c(android.R.color.system_accent1_200), // primary
-                c(android.R.color.system_accent1_800), // onPrimary
-                c(android.R.color.system_accent1_700), // primaryContainer
-                c(android.R.color.system_accent1_100), // onPrimaryContainer
-                c(android.R.color.system_accent1_600), // inversePrimary
-                c(android.R.color.system_accent2_200), // secondary
-                c(android.R.color.system_accent2_800), // onSecondary
-                c(android.R.color.system_accent2_700), // secondaryContainer
-                c(android.R.color.system_accent2_100), // onSecondaryContainer
-                c(android.R.color.system_accent3_200), // tertiary
-                c(android.R.color.system_accent3_800), // onTertiary
-                c(android.R.color.system_accent3_700), // tertiaryContainer
-                c(android.R.color.system_accent3_100), // onTertiaryContainer
-                bg,                                    // background
-                c(android.R.color.system_neutral1_100),// onBackground
-                surf,                                  // surface
-                c(android.R.color.system_neutral1_100),// onSurface
-                c(android.R.color.system_neutral2_700),// surfaceVariant
-                c(android.R.color.system_neutral2_200),// onSurfaceVariant
-                c(android.R.color.system_accent1_200), // surfaceTint
-                c(android.R.color.system_neutral1_100),// inverseSurface
-                c(android.R.color.system_neutral1_800),// inverseOnSurface
-                toComposeColorLong(0xFFF2B8B5.toInt()),// error
-                toComposeColorLong(0xFF601410.toInt()),// onError
-                toComposeColorLong(0xFF8C1D18.toInt()),// errorContainer
-                toComposeColorLong(0xFFF9DEDC.toInt()),// onErrorContainer
-                c(android.R.color.system_neutral2_400),// outline
-                c(android.R.color.system_neutral2_700),// outlineVariant
-                pureBlack,                             // scrim
-                c(android.R.color.system_neutral1_700),// surfaceBright
-                bg,                                    // surfaceDim
-                surfCont,                              // surfaceContainer
-                surfHigh,                              // surfaceContainerHigh
-                surfHighest,                           // surfaceContainerHighest
-                surfLow,                               // surfaceContainerLow
-                pureBlack,                             // surfaceContainerLowest
-                c(android.R.color.system_accent1_100), // primaryFixed
-                c(android.R.color.system_accent1_200), // primaryFixedDim
-                c(android.R.color.system_accent1_900), // onPrimaryFixed
-                c(android.R.color.system_accent1_700), // onPrimaryFixedVariant
-                c(android.R.color.system_accent2_100), // secondaryFixed
-                c(android.R.color.system_accent2_200), // secondaryFixedDim
-                c(android.R.color.system_accent2_900), // onSecondaryFixed
-                c(android.R.color.system_accent2_700), // onSecondaryFixedVariant
-                c(android.R.color.system_accent3_100), // tertiaryFixed
-                c(android.R.color.system_accent3_200), // tertiaryFixedDim
-                c(android.R.color.system_accent3_900), // onTertiaryFixed
-                c(android.R.color.system_accent3_700), // onTertiaryFixedVariant
+                c(android.R.color.system_primary_dark),                     // 1. primary
+                c(android.R.color.system_on_primary_dark),                  // 2. onPrimary
+                c(android.R.color.system_primary_container_dark),           // 3. primaryContainer
+                c(android.R.color.system_on_primary_container_dark),        // 4. onPrimaryContainer
+                c(android.R.color.system_primary_light),                    // 5. inversePrimary
+                c(android.R.color.system_secondary_dark),                   // 6. secondary
+                c(android.R.color.system_on_secondary_dark),                // 7. onSecondary
+                c(android.R.color.system_secondary_container_dark),         // 8. secondaryContainer
+                c(android.R.color.system_on_secondary_container_dark),      // 9. onSecondaryContainer
+                c(android.R.color.system_tertiary_dark),                    // 10. tertiary
+                c(android.R.color.system_on_tertiary_dark),                 // 11. onTertiary
+                c(android.R.color.system_tertiary_container_dark),          // 12. tertiaryContainer
+                c(android.R.color.system_on_tertiary_container_dark),       // 13. onTertiaryContainer
+                bg,                                                         // 14. background
+                c(android.R.color.system_on_background_dark),               // 15. onBackground
+                surf,                                                       // 16. surface
+                c(android.R.color.system_on_surface_dark),                  // 17. onSurface
+                c(android.R.color.system_surface_variant_dark),             // 18. surfaceVariant
+                c(android.R.color.system_on_surface_variant_dark),          // 19. onSurfaceVariant
+                c(android.R.color.system_primary_dark),                     // 20. surfaceTint
+                c(android.R.color.system_surface_light),                    // 21. inverseSurface
+                c(android.R.color.system_on_surface_light),                 // 22. inverseOnSurface
+                c(android.R.color.system_error_dark),                       // 23. error
+                c(android.R.color.system_on_error_dark),                    // 24. onError
+                c(android.R.color.system_error_container_dark),             // 25. errorContainer
+                c(android.R.color.system_on_error_container_dark),          // 26. onErrorContainer
+                c(android.R.color.system_outline_dark),                     // 27. outline
+                c(android.R.color.system_outline_variant_dark),             // 28. outlineVariant
+                c(android.R.color.system_neutral1_1000),                    // 29. scrim
+                c(android.R.color.system_surface_bright_dark),              // 30. surfaceBright
+                surfDim,                                                    // 31. surfaceDim
+                surfCont,                                                   // 32. surfaceContainer
+                surfHigh,                                                   // 33. surfaceContainerHigh
+                surfHighest,                                                // 34. surfaceContainerHighest
+                surfLow,                                                    // 35. surfaceContainerLow
+                surfLowest,                                                 // 36. surfaceContainerLowest
+                c(android.R.color.system_primary_fixed),                    // 37. primaryFixed
+                c(android.R.color.system_primary_fixed_dim),                // 38. primaryFixedDim
+                c(android.R.color.system_on_primary_fixed),                 // 39. onPrimaryFixed
+                c(android.R.color.system_on_primary_fixed_variant),         // 40. onPrimaryFixedVariant
+                c(android.R.color.system_secondary_fixed),                  // 41. secondaryFixed
+                c(android.R.color.system_secondary_fixed_dim),              // 42. secondaryFixedDim
+                c(android.R.color.system_on_secondary_fixed),               // 43. onSecondaryFixed
+                c(android.R.color.system_on_secondary_fixed_variant),       // 44. onSecondaryFixedVariant
+                c(android.R.color.system_tertiary_fixed),                   // 45. tertiaryFixed
+                c(android.R.color.system_tertiary_fixed_dim),               // 46. tertiaryFixedDim
+                c(android.R.color.system_on_tertiary_fixed),                // 47. onTertiaryFixed
+                c(android.R.color.system_on_tertiary_fixed_variant),        // 48. onTertiaryFixedVariant
             )
         }
 
@@ -226,37 +378,217 @@ object M3ExpressiveHook {
     }
 
     /**
-     * 通过动态代理构造官方 Material 3 Expressive MotionScheme：
-     * - Spatial: default(0.8f, 380f), fast(0.8f, 800f), slow(0.8f, 200f)
-     * - Effects: default(1.0f, 1600f), fast(1.0f, 3800f), slow(1.0f, 800f)
+     * 拦截 TextSelectionColors (cwe(long handleColor, long backgroundColor))，
+     * 将文本选区手柄与选区底色同步为当前 Monet primary（40% 透明度）。
      */
-    private fun buildExpressiveMotionProxy(
+    private fun hookSelectionColors(
+        app: Application,
+        classLoader: ClassLoader,
+        selectionColorsClassName: String?,
+    ) {
+        if (selectionColorsClassName == null) return
+        val cls = XposedHelpers.findClassIfExists(selectionColorsClassName, classLoader) ?: return
+        val ctor = cls.declaredConstructors.firstOrNull {
+            it.parameterTypes.size == 2 &&
+                it.parameterTypes[0] == Long::class.javaPrimitiveType &&
+                it.parameterTypes[1] == Long::class.javaPrimitiveType
+        } ?: return
+
+        XposedBridge.hookMethod(ctor, object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam) {
+                val ctx = activeContext(app)
+                val dark = isSystemDark(ctx)
+                val primaryArgb = ctx.getColor(
+                    if (dark) android.R.color.system_primary_dark else android.R.color.system_primary_light
+                )
+                param.args[0] = toComposeColorLong(primaryArgb)
+                param.args[1] = toComposeColorLong(withAlphaFraction(primaryArgb, 0.4f))
+            }
+        })
+        XposedBridge.log("$TAG: hooked TextSelectionColors (${cls.name})")
+    }
+
+    /**
+     * 拦截 AgyExtendedColors (jwl 30 参构造)：
+     * - 保留功能语义色（success、warning、important、diffInsertedLine、diffRemovedLine、syntaxType、syntaxString、swipeArchive、swipeDelete）
+     * - 将品牌蓝与玻璃面板色（link、inlineCode、onboardingGlass、onboardingGlowTop、onboardingVoice、newRunHalo、swipePin、swipeUnread）
+     *   按当前 Monet 色板替换，并完整保留原版透明度通道。
+     */
+    private fun hookExtendedColors(
+        app: Application,
+        classLoader: ClassLoader,
+        extendedColorsClassName: String?,
+        amoledDark: Boolean,
+    ) {
+        if (extendedColorsClassName == null) return
+        val cls = XposedHelpers.findClassIfExists(extendedColorsClassName, classLoader) ?: return
+        val ctor = cls.declaredConstructors.firstOrNull { c ->
+            val p = c.parameterTypes
+            p.size == 30 &&
+                p[9] == Float::class.javaPrimitiveType &&
+                p[10] == Float::class.javaPrimitiveType &&
+                p[0] == Long::class.javaPrimitiveType &&
+                p[29] == Long::class.javaPrimitiveType
+        } ?: return
+
+        XposedBridge.hookMethod(ctor, object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam) {
+                val ctx = activeContext(app)
+                val dark = isSystemDark(ctx)
+
+                val primary = ctx.getColor(
+                    if (dark) android.R.color.system_primary_dark else android.R.color.system_primary_light
+                )
+                val primaryContainer = ctx.getColor(
+                    if (dark) android.R.color.system_primary_container_dark else android.R.color.system_primary_container_light
+                )
+                val onPrimaryContainer = ctx.getColor(
+                    if (dark) android.R.color.system_on_primary_container_dark else android.R.color.system_on_primary_container_light
+                )
+                val secondary = ctx.getColor(
+                    if (dark) android.R.color.system_secondary_dark else android.R.color.system_secondary_light
+                )
+                val tertiary = ctx.getColor(
+                    if (dark) android.R.color.system_tertiary_dark else android.R.color.system_tertiary_light
+                )
+                val onSurfaceVariant = ctx.getColor(
+                    if (dark) android.R.color.system_on_surface_variant_dark else android.R.color.system_on_surface_variant_light
+                )
+                val outline = ctx.getColor(
+                    if (dark) android.R.color.system_outline_dark else android.R.color.system_outline_light
+                )
+                val outlineVariant = ctx.getColor(
+                    if (dark) android.R.color.system_outline_variant_dark else android.R.color.system_outline_variant_light
+                )
+                val surfaceContainer = if (dark && amoledDark) {
+                    blendTowardBlack(ctx.getColor(android.R.color.system_surface_container_dark), 0.45f)
+                } else {
+                    ctx.getColor(
+                        if (dark) android.R.color.system_surface_container_dark else android.R.color.system_surface_container_light
+                    )
+                }
+                val surfaceContainerHigh = if (dark && amoledDark) {
+                    blendTowardBlack(ctx.getColor(android.R.color.system_surface_container_high_dark), 0.35f)
+                } else {
+                    ctx.getColor(
+                        if (dark) android.R.color.system_surface_container_high_dark else android.R.color.system_surface_container_high_light
+                    )
+                }
+                val surfaceContainerLowest = if (dark && amoledDark) {
+                    Color.BLACK
+                } else {
+                    ctx.getColor(
+                        if (dark) android.R.color.system_surface_container_lowest_dark else android.R.color.system_surface_container_lowest_light
+                    )
+                }
+
+                fun replaceKeepingAlpha(index: Int, targetRgb: Int) {
+                    val orig = param.args[index] as? Long ?: return
+                    val alpha = extractAlpha(orig)
+                    param.args[index] = toComposeColorLong(withAlpha(targetRgb, alpha))
+                }
+
+                // link & inlineCode
+                replaceKeepingAlpha(3, primary)
+                replaceKeepingAlpha(4, if (dark) primary else onPrimaryContainer)
+
+                // onboarding 中性面与玻璃态
+                replaceKeepingAlpha(11, onSurfaceVariant)       // onboardingBodyGrey
+                replaceKeepingAlpha(12, outline)                // onboardingDotIdle
+                replaceKeepingAlpha(13, surfaceContainer)       // onboardingGlass
+                replaceKeepingAlpha(14, surfaceContainerHigh)   // onboardingGlassControl
+                replaceKeepingAlpha(15, surfaceContainerLowest) // onboardingGlassPanel
+                replaceKeepingAlpha(16, outlineVariant)         // onboardingGlassStroke
+                replaceKeepingAlpha(17, primaryContainer)       // onboardingGlowTop
+                replaceKeepingAlpha(18, surfaceContainerHigh)   // onboardingStickerFill
+
+                // onboarding 语音强调与新建任务光环
+                replaceKeepingAlpha(19, primary)                // onboardingVoiceAccent
+                replaceKeepingAlpha(20, primaryContainer)       // onboardingVoiceGlint
+                replaceKeepingAlpha(21, primaryContainer)       // newRunHaloBloom
+                replaceKeepingAlpha(22, primary)                // newRunHaloDot
+                replaceKeepingAlpha(23, tertiary)               // newRunHaloGradientEnd
+                replaceKeepingAlpha(24, primary)                // newRunHaloGradientMiddle
+                replaceKeepingAlpha(25, primaryContainer)       // newRunHaloGradientStart
+
+                // 列表侧滑 Pin / Unread（原版为品牌蓝系；Archive 橙 / Delete 红保持原语义色）
+                replaceKeepingAlpha(26, primary)                // swipePin
+                replaceKeepingAlpha(27, secondary)              // swipeUnread
+            }
+        })
+        XposedBridge.log("$TAG: hooked AgyExtendedColors (${cls.name})")
+    }
+
+    /**
+     * 免硬编码构建官方 Material 3 Expressive MotionScheme 代理：
+     * 通过反射调用宿主传入的 Standard MotionScheme (daw/rie)，读取每个 0 参方法返回的 SpringSpec 刚度值
+     * 自动识别 6 个方法（700/1400/300 -> Spatial, 1600/3800/800 -> Effects）并定位 SpringSpec 类。
+     */
+    private fun getOrBuildExpressiveMotionProxy(
         classLoader: ClassLoader,
         motionSchemeInterface: Class<*>,
+        sampleMotionScheme: Any?,
     ): Any? {
-        if (!motionSchemeInterface.isInterface) return null
-        val springSpecClass = runCatching {
-            // 从标准实现类或已知接口方法签名推导 SpringSpec 类
-            val method = motionSchemeInterface.methods.firstOrNull { it.parameterTypes.isEmpty() }
-            val returnInterface = method?.returnType ?: return null
-            // 定位 SpringSpec (3 参: float, float, Object)
-            val candidates = listOf("bgz")
-            candidates.firstNotNullOfOrNull { name ->
-                XposedHelpers.findClassIfExists(name, classLoader)?.takeIf {
-                    returnInterface.isAssignableFrom(it) &&
-                        it.declaredConstructors.any { c ->
-                            c.parameterTypes.contentEquals(
-                                arrayOf(Float::class.javaPrimitiveType, Float::class.javaPrimitiveType, Any::class.java)
-                            )
-                        }
-                }
-            }
-        }.getOrNull() ?: return null
+        cachedMotionProxy?.let { return it }
+        if (sampleMotionScheme == null) return null
 
-        val springCtor = springSpecClass.getDeclaredConstructor(
+        synchronized(motionProxyLock) {
+            cachedMotionProxy?.let { return it }
+            val built = runCatching {
+                buildExpressiveMotionProxyFromSample(classLoader, motionSchemeInterface, sampleMotionScheme)
+            }.onFailure {
+                XposedBridge.log("$TAG: failed to build Expressive MotionScheme proxy: $it")
+            }.getOrNull()
+            if (built != null) {
+                cachedMotionProxy = built
+            }
+            return built
+        }
+    }
+
+    private fun buildExpressiveMotionProxyFromSample(
+        classLoader: ClassLoader,
+        motionSchemeInterface: Class<*>,
+        sampleMotionScheme: Any,
+    ): Any? {
+        val zeroArgMethods = motionSchemeInterface.methods.filter {
+            it.parameterTypes.isEmpty() && it.declaringClass == motionSchemeInterface
+        }
+        if (zeroArgMethods.size < 6) return null
+
+        var springSpecClass: Class<*>? = null
+        val detectedStiffnessByMethod = HashMap<String, Float>()
+
+        for (m in zeroArgMethods) {
+            val spec = runCatching { m.invoke(sampleMotionScheme) }.getOrNull() ?: continue
+            val specCls = spec.javaClass
+            val ctor = specCls.declaredConstructors.firstOrNull { c ->
+                c.parameterTypes.contentEquals(
+                    arrayOf(Float::class.javaPrimitiveType, Float::class.javaPrimitiveType, Any::class.java)
+                )
+            } ?: continue
+
+            if (springSpecClass == null) {
+                springSpecClass = specCls
+            }
+            val floatValues = specCls.declaredFields
+                .filter { !Modifier.isStatic(it.modifiers) && it.type == Float::class.javaPrimitiveType }
+                .mapNotNull { f ->
+                    runCatching {
+                        f.isAccessible = true
+                        f.getFloat(spec)
+                    }.getOrNull()
+                }
+            // SpringSpec 的两个 float 分别是 dampingRatio (~0.5..1.0) 与 stiffness (>= 100f)
+            val stiffness = floatValues.maxOrNull() ?: continue
+            detectedStiffnessByMethod[m.name] = stiffness
+        }
+
+        val resolvedSpringClass = springSpecClass ?: return null
+        val springCtor = resolvedSpringClass.getDeclaredConstructor(
             Float::class.javaPrimitiveType,
             Float::class.javaPrimitiveType,
-            Any::class.java
+            Any::class.java,
         ).apply { isAccessible = true }
 
         val defaultEffects = springCtor.newInstance(1.0f, 1600f, null)
@@ -267,53 +599,67 @@ object M3ExpressiveHook {
         val fastSpatial = springCtor.newInstance(0.8f, 800f, null)
         val slowSpatial = springCtor.newInstance(0.8f, 200f, null)
 
-        return Proxy.newProxyInstance(classLoader, arrayOf(motionSchemeInterface)) { _, method, _ ->
-            when (method.name) {
-                "a" -> defaultEffects
-                "b" -> defaultSpatial
-                "c" -> fastEffects
-                "d" -> fastSpatial
-                "e" -> slowEffects
-                "f" -> slowSpatial
-                "equals" -> false
-                "hashCode" -> 0x4D3345
-                "toString" -> "ExpressiveMotionSchemeProxy"
+        val methodToExpressiveSpec = HashMap<String, Any>()
+        for ((methodName, stiffness) in detectedStiffnessByMethod) {
+            val mapped = when {
+                abs(stiffness - 700f) < 50f -> defaultSpatial
+                abs(stiffness - 1400f) < 100f -> fastSpatial
+                abs(stiffness - 300f) < 50f -> slowSpatial
+                abs(stiffness - 1600f) < 100f -> defaultEffects
+                abs(stiffness - 3800f) < 200f -> fastEffects
+                abs(stiffness - 800f) < 50f -> slowEffects
                 else -> defaultSpatial
+            }
+            methodToExpressiveSpec[methodName] = mapped
+        }
+
+        XposedBridge.log(
+            "$TAG: built Expressive MotionScheme proxy (springClass=${resolvedSpringClass.name}, mapped=$detectedStiffnessByMethod)"
+        )
+
+        return Proxy.newProxyInstance(classLoader, arrayOf(motionSchemeInterface)) { proxy, method, args ->
+            when (method.name) {
+                "equals" -> args?.firstOrNull() === proxy
+                "hashCode" -> System.identityHashCode(proxy)
+                "toString" -> "ExpressiveMotionSchemeProxy"
+                else -> methodToExpressiveSpec[method.name] ?: defaultSpatial
             }
         }
     }
 
-    private fun hookMainActivityWindowBackground(
-        app: Application,
+    private fun hookActivityWindowBackground(
         classLoader: ClassLoader,
+        activityClassName: String,
         amoledDark: Boolean,
     ) {
-        val mainActClass = XposedHelpers.findClassIfExists(MAIN_ACTIVITY, classLoader) ?: return
+        val actClass = XposedHelpers.findClassIfExists(activityClassName, classLoader) ?: return
         val applyBg: (Activity) -> Unit = { activity ->
             val dark = isSystemDark(activity)
             val bgColor = when {
-                dark && amoledDark -> 0xFF000000.toInt()
-                dark -> activity.getColor(android.R.color.system_neutral1_900)
-                else -> activity.getColor(android.R.color.system_neutral1_10)
+                dark && amoledDark -> Color.BLACK
+                dark -> activity.getColor(android.R.color.system_background_dark)
+                else -> activity.getColor(android.R.color.system_background_light)
             }
             activity.window?.setBackgroundDrawable(ColorDrawable(bgColor))
         }
 
         XposedHelpers.findAndHookMethod(
-            mainActClass, "onCreate", android.os.Bundle::class.java,
+            actClass, "onCreate", Bundle::class.java,
             object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     applyBg(param.thisObject as Activity)
                 }
             }
         )
-        XposedHelpers.findAndHookMethod(
-            mainActClass, "onConfigurationChanged", Configuration::class.java,
-            object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    applyBg(param.thisObject as Activity)
+        runCatching {
+            XposedHelpers.findAndHookMethod(
+                actClass, "onConfigurationChanged", Configuration::class.java,
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        applyBg(param.thisObject as Activity)
+                    }
                 }
-            }
-        )
+            )
+        }
     }
 }

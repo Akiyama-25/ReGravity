@@ -25,12 +25,14 @@ class HookEntry : IXposedHookLoadPackage {
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         // 1. 模块自身激活态检测
         if (lpparam.packageName == BuildConfig.APPLICATION_ID) {
-            XposedHelpers.findAndHookMethod(
-                ModuleStatus::class.java.name,
-                lpparam.classLoader,
-                "isActivated",
-                XC_MethodReplacement.returnConstant(true)
-            )
+            runCatching {
+                XposedHelpers.findAndHookMethod(
+                    ModuleStatus::class.java.name,
+                    lpparam.classLoader,
+                    "isActivated",
+                    XC_MethodReplacement.returnConstant(true)
+                )
+            }
             return
         }
 
@@ -41,9 +43,12 @@ class HookEntry : IXposedHookLoadPackage {
         val config = TweakConfig.loadFromXposed()
         XposedBridge.log("$TAG: loaded in ${lpparam.packageName}, config=$config")
 
-        // 先在 Application.onCreate 之前用 DexKit 解析核心锚点（避免 jwp <clinit> 抢跑）
+        val apkPath = lpparam.appInfo.sourceDir
+        val dataDir = lpparam.appInfo.dataDir
+
+        // 在 Application.onCreate 之前借助文件缓存解析核心锚点（避免 jwp <clinit> 抢跑）
         val earlyAnchors = runCatching {
-            DexKitResolver.resolve(lpparam.appInfo.sourceDir, null, 0L)
+            DexKitResolver.resolve(apkPath, dataDir)
         }.onFailure {
             XposedBridge.log("$TAG: early DexKit resolve failed: $it")
         }.getOrNull()
@@ -59,12 +64,8 @@ class HookEntry : IXposedHookLoadPackage {
             object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val app = param.thisObject as Application
-                    val versionCode = runCatching {
-                        app.packageManager.getPackageInfo(app.packageName, 0).longVersionCode
-                    }.getOrDefault(0L)
-
                     val anchors = earlyAnchors ?: runCatching {
-                        DexKitResolver.resolve(lpparam.appInfo.sourceDir, app, versionCode)
+                        DexKitResolver.resolve(apkPath, app.applicationInfo.dataDir)
                     }.onFailure {
                         XposedBridge.log("$TAG: late DexKit resolve failed: $it")
                     }.getOrNull() ?: return
@@ -84,10 +85,18 @@ class HookEntry : IXposedHookLoadPackage {
         config: TweakConfig,
     ) {
         if (config.enableSystemFont) {
-            SystemFontHook.install(classLoader, anchors, config)
+            runCatching {
+                SystemFontHook.install(classLoader, anchors, config)
+            }.onFailure {
+                XposedBridge.log("$TAG: SystemFontHook failed: $it")
+            }
         }
         if (config.enableSystemTextSelection) {
-            SystemTextSelectionHook.install(classLoader, anchors, config)
+            runCatching {
+                SystemTextSelectionHook.install(classLoader, anchors, config)
+            }.onFailure {
+                XposedBridge.log("$TAG: SystemTextSelectionHook failed: $it")
+            }
         }
     }
 
@@ -98,10 +107,18 @@ class HookEntry : IXposedHookLoadPackage {
         config: TweakConfig,
     ) {
         if (config.enableM3E) {
-            M3ExpressiveHook.install(app, classLoader, anchors, config)
+            runCatching {
+                M3ExpressiveHook.install(app, classLoader, anchors, config)
+            }.onFailure {
+                XposedBridge.log("$TAG: M3ExpressiveHook failed: $it")
+            }
         }
         if (config.enableNotificationPrewarm) {
-            NotificationPrewarmHook.install(app, classLoader, anchors, config)
+            runCatching {
+                NotificationPrewarmHook.install(app, classLoader, anchors, config)
+            }.onFailure {
+                XposedBridge.log("$TAG: NotificationPrewarmHook failed: $it")
+            }
         }
     }
 }
